@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/thiagoDOTjpeg/caffe/compare/v1.1.0...v1.2.0) (2026-12-23)
+
+
+### Features
+
+* correct failed validation, protect paths, judge criteria by rule and stop loops without progress ([96a133d](https://github.com/thiagoDOTjpeg/caffe/commit/96a133d28b64c4c4fb29346f0c871530537237a1))
+
 ## [1.1.0](https://github.com/thiagoDOTjpeg/caffe/compare/v1.0.1...v1.1.0) (2026-11-19)
 
 
