@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -54,6 +55,7 @@ type Orchestration struct {
 	MaxConcurrentAgents int           `yaml:"max_concurrent_agents"`
 	MaxTaskRetries      int           `yaml:"max_task_retries"`
 	MaxReviewRounds     int           `yaml:"max_review_rounds"`
+	MaxValidationRounds int           `yaml:"max_validation_rounds"`
 	DefaultTimeout      time.Duration `yaml:"default_timeout"`
 }
 
@@ -66,6 +68,8 @@ type AgentSpec struct {
 type Validation struct {
 	Commands []string      `yaml:"commands"`
 	Timeout  time.Duration `yaml:"timeout"`
+
+	ProtectedPaths []string `yaml:"protected_paths"`
 }
 
 type Git struct {
@@ -103,7 +107,7 @@ func Default(projectName string) *Config {
 			IdleNudgeAfter: 45 * time.Second, IdleGiveUpAfter: 5 * time.Minute,
 		},
 		Orchestration: Orchestration{
-			MaxConcurrentAgents: 3, MaxTaskRetries: 2, MaxReviewRounds: 2, DefaultTimeout: 30 * time.Minute,
+			MaxConcurrentAgents: 3, MaxTaskRetries: 2, MaxReviewRounds: 2, MaxValidationRounds: 2, DefaultTimeout: 30 * time.Minute,
 		},
 		Agents: map[string]AgentSpec{
 			"planner":    {Kind: "claude"},
@@ -195,6 +199,9 @@ func (c *Config) resolve(projectRoot string) error {
 	if n := c.Orchestration.MaxReviewRounds; n < 0 || n > 10 {
 		add("orchestration.max_review_rounds must be between 0 and 10, got %d", n)
 	}
+	if n := c.Orchestration.MaxValidationRounds; n < 0 || n > 10 {
+		add("orchestration.max_validation_rounds must be between 0 and 10, got %d", n)
+	}
 	if c.Orchestration.DefaultTimeout < time.Minute {
 		add("orchestration.default_timeout must be at least 1m")
 	}
@@ -219,6 +226,11 @@ func (c *Config) resolve(projectRoot string) error {
 	if len(c.Validation.Commands) > 0 && c.Validation.Timeout < time.Second {
 		add("validation.timeout must be at least 1s")
 	}
+	for i, p := range c.Validation.ProtectedPaths {
+		if _, err := path.Match(p, ""); err != nil || strings.TrimSpace(p) == "" || strings.HasPrefix(p, "/") {
+			add("validation.protected_paths[%d] %q is not a valid relative pattern", i, p)
+		}
+	}
 	if !branchPrefixRE.MatchString(c.Git.BranchPrefix) {
 		add("git.branch_prefix %q is not a valid branch prefix", c.Git.BranchPrefix)
 	}
@@ -235,6 +247,21 @@ func (c *Config) resolve(projectRoot string) error {
 		return errors.New("invalid configuration: " + strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// Protected reports whether a changed file (slash-separated, relative to the
+// repository root) matches validation.protected_paths: a path.Match pattern,
+// or a prefix when the pattern ends with "/".
+func (c *Config) Protected(file string) bool {
+	for _, p := range c.Validation.ProtectedPaths {
+		if strings.HasSuffix(p, "/") && strings.HasPrefix(file, p) {
+			return true
+		}
+		if ok, _ := path.Match(p, file); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Config) Agent(role contracts.Role) AgentSpec { return c.Agents[string(role)] }

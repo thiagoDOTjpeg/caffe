@@ -140,8 +140,8 @@ const fullPlan = `{"goal":"Add the feature","tasks":[
 
 const (
 	okReport      = `{"status":"completed","summary":"did it"}`
-	approveReport = `{"status":"completed","summary":"looks good","approved":true,"findings":[]}`
-	rejectReport  = `{"status":"completed","summary":"not yet","approved":false,"findings":[{"severity":"high","file":"feature.txt","line":1,"description":"content-must-say-fixed"}]}`
+	approveReport = `{"status":"completed","summary":"looks good","approved":true,"findings":[],"criteria":[{"index":1,"met":true,"evidence":"feature.txt is there"}]}`
+	rejectReport  = `{"status":"completed","summary":"not yet","approved":false,"findings":[{"severity":"high","file":"feature.txt","line":1,"description":"content-must-say-fixed"}],"criteria":[{"index":1,"met":true,"evidence":"feature.txt is there"}]}`
 )
 
 func goodAgents(role c.Role, cwd, prompt string) string {
@@ -416,6 +416,9 @@ func TestValidationFailureRecordsRealExitCode(t *testing.T) {
 	if run.Status != c.RunFailed || tasks["validate"].Status != c.TaskFailed || tasks["validate"].Attempts != 1 {
 		t.Fatalf("run=%s validate=%s attempts=%d", run.Status, tasks["validate"].Status, tasks["validate"].Attempts)
 	}
+	if n := len(e.sc.seen(c.RoleDeveloper)); n != 2 || !strings.Contains(tasks["validate"].Error, "no progress") {
+		t.Errorf("a correction that changes nothing must stop the loop: developer runs = %d, validate error = %q", n, tasks["validate"].Error)
+	}
 	execs, _ := e.store.ListExecutions(context.Background(), run.ID)
 	codes := map[string]int{}
 	for _, ex := range execs {
@@ -428,6 +431,105 @@ func TestValidationFailureRecordsRealExitCode(t *testing.T) {
 	}
 	if codes[check] != 0 || codes[fail] != 3 || len(codes) != 2 {
 		t.Fatalf("exit codes = %v", codes)
+	}
+}
+
+func TestValidationFailureTriggersCorrection(t *testing.T) {
+	e := newEnv(t, func(cfg *config.Config) {
+		cfg.Validation.Commands = []string{helperCommand(t, "check-file", "fixed.txt")}
+	})
+	e.sc.handle = func(role c.Role, cwd, prompt string) string {
+		if role == c.RoleDeveloper && strings.Contains(prompt, "exited 1") {
+			os.WriteFile(filepath.Join(cwd, "fixed.txt"), []byte("ok\n"), 0o644)
+			return okReport
+		}
+		return goodAgents(role, cwd, prompt)
+	}
+	run, err := e.o.Run(context.Background(), "Add the feature", nil)
+	if err != nil || run.Status != c.RunCompleted {
+		t.Fatalf("run = %s (%s), err = %v", run.Status, run.Error, err)
+	}
+	tasks := e.tasks(run.ID)
+	if n := len(e.sc.seen(c.RoleDeveloper)); n != 2 || tasks["impl"].Attempts != 2 {
+		t.Fatalf("developer runs = %d, impl attempts = %d", n, tasks["impl"].Attempts)
+	}
+	if tasks["validate"].Attempts != 1 {
+		t.Errorf("validator retried as a task: attempts=%d", tasks["validate"].Attempts)
+	}
+	gitRun(t, e.repo, "show", tasks["impl"].BranchName+":fixed.txt")
+}
+
+func TestValidationNeverPassingStopsAfterTheRounds(t *testing.T) {
+	e := newEnv(t, func(cfg *config.Config) { cfg.Validation.Commands = []string{helperCommand(t, "fail")} })
+	tries := 0
+	e.sc.handle = func(role c.Role, cwd, prompt string) string {
+		if role == c.RoleDeveloper {
+			tries++
+			os.WriteFile(filepath.Join(cwd, "feature.txt"), []byte(strings.Repeat("x", tries)), 0o644)
+			return okReport
+		}
+		return goodAgents(role, cwd, prompt)
+	}
+	run, err := e.o.Run(context.Background(), "Add the feature", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := e.tasks(run.ID)["validate"]; tries != 3 || !strings.Contains(v.Error, "after 2 correction rounds") {
+		t.Fatalf("developer runs = %d (want 1 + 2 corrections), validate error = %q", tries, v.Error)
+	}
+}
+
+func TestUnmetCriterionRejectsAnApproval(t *testing.T) {
+	e := newEnv(t, nil)
+	reviews := 0
+	e.sc.handle = func(role c.Role, cwd, prompt string) string {
+		switch role {
+		case c.RoleReviewer:
+			if !strings.Contains(prompt, "1. feature.txt exists") {
+				t.Errorf("reviewer prompt does not number the developer's criteria")
+			}
+			if reviews++; reviews == 1 {
+				return `{"status":"completed","summary":"fine","approved":true,"findings":[],"criteria":[{"index":1,"met":false,"evidence":"file-is-empty"}]}`
+			}
+		case c.RoleDeveloper:
+			if strings.Contains(prompt, "file-is-empty") {
+				os.WriteFile(filepath.Join(cwd, "feature.txt"), []byte("filled\n"), 0o644)
+				return okReport
+			}
+		}
+		return goodAgents(role, cwd, prompt)
+	}
+	run, err := e.o.Run(context.Background(), "Add the feature", nil)
+	if err != nil || run.Status != c.RunCompleted {
+		t.Fatalf("run = %s (%s), err = %v", run.Status, run.Error, err)
+	}
+	if reviews != 2 || len(e.sc.seen(c.RoleDeveloper)) != 2 {
+		t.Fatalf("reviews=%d developer runs=%d", reviews, len(e.sc.seen(c.RoleDeveloper)))
+	}
+}
+
+func TestProtectedPathsRejectTheChange(t *testing.T) {
+	e := newEnv(t, func(cfg *config.Config) {
+		cfg.Validation.ProtectedPaths = []string{"tests/"}
+		cfg.Orchestration.MaxTaskRetries = 1
+	})
+	e.sc.handle = func(role c.Role, cwd, prompt string) string {
+		if role == c.RoleDeveloper {
+			os.MkdirAll(filepath.Join(cwd, "tests"), 0o755)
+			os.WriteFile(filepath.Join(cwd, "tests", "weakened.txt"), []byte("skip\n"), 0o644)
+		}
+		return goodAgents(role, cwd, prompt)
+	}
+	run, err := e.o.Run(context.Background(), "Add the feature", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := e.tasks(run.ID)["impl"]
+	if run.Status != c.RunFailed || impl.Status != c.TaskFailed || !strings.Contains(impl.Error, "tests/weakened.txt") {
+		t.Fatalf("run=%s impl=%s (%s)", run.Status, impl.Status, impl.Error)
+	}
+	if p := e.sc.seen(c.RoleDeveloper); len(p) != 2 || !strings.Contains(p[0], "`tests/`") || !strings.Contains(p[1], "protected files") {
+		t.Errorf("developer was not told about the protected paths or why it failed")
 	}
 }
 

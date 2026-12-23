@@ -153,9 +153,9 @@ sends at most twice.
 | Role | Working directory | After the agent reports |
 |---|---|---|
 | researcher | project root | warn if `git status` of the checkout changed |
-| developer | own worktree `.caffe/worktrees/<run>/<task>` on branch `<prefix>/<run>/<task>`, created from the base commit or from the branch of the developer task it depends on | commit leftovers, store the diff, warn when the branch conflicts with another completed developer branch (`git merge-tree`). **No diff = failure**, whatever the report says |
+| developer | own worktree `.caffe/worktrees/<run>/<task>` on branch `<prefix>/<run>/<task>`, created from the base commit or from the branch of the developer task it depends on | commit leftovers, store the diff, warn when the branch conflicts with another completed developer branch (`git merge-tree`). **No diff = failure**, whatever the report says. **A diff touching `validation.protected_paths` = failure** (a directory prefix ending in `/`, or a `path.Match` pattern) |
 | reviewer | the worktree of the developer task it depends on (project root if none) | if rejected: correction round (below). Stray edits by the reviewer are discarded |
-| validator | same worktree | with `validation.commands`: no agent; Caffè runs the commands and records exit codes |
+| validator | same worktree | with `validation.commands`: no agent; Caffè runs the commands and records exit codes. If any fails: correction round (below) |
 
 A read/write lock per worktree keeps a correction from rewriting a tree that a
 reviewer or validator is reading, and makes concurrent writers impossible.
@@ -173,12 +173,30 @@ human lease without a heartbeat for 15 s is taken over only if the worktree
 is clean. Without human leases nothing changes. Studio releases its lease
 only on a clean worktree, so no agent commit can contain manual edits.
 
-**Review loop.** A reviewer report must contain `approved`. On rejection (with
+**Review loop.** A reviewer report must contain `approved` and, under
+`criteria`, a verdict (`index`, `met`, `evidence`) on every acceptance
+criterion of the reviewed developer task (its own criteria when it reviews no
+developer task). A missing verdict or one without evidence makes the report
+invalid, so the reviewer is retried; an unmet criterion turns the report into a
+rejection with a finding, whatever `approved` said. On rejection (with
 at least one finding) the developer task goes `completed → reviewing`, a new
 developer agent gets the findings in the same worktree, the diff is collected
 again, the task returns to `completed`, and the reviewer runs again — up to
 `max_review_rounds` corrections. Still rejected, or a failed correction, fails
 the reviewer task permanently and cancels its dependents.
+
+**Validation loop.** The same correction, driven by the orchestrator's own
+evidence instead of an agent's opinion: each failed command becomes a finding
+with its real exit code and the tail of its output, the developer corrects in
+the same worktree, and the commands run again (logs under
+`attempt-N-round-M/`) — up to `max_validation_rounds` corrections. Still
+failing, or a failed correction, fails the validator task permanently. The
+validator task itself is not retried, and the correction is not re-reviewed.
+
+**No progress.** Both loops hash the developer task's diff before and after
+each correction. A correction whose diff equals any earlier state of that task
+in the run (unchanged, or back to a previous round) fails the correction with
+"no progress" instead of spending the remaining rounds.
 
 **Results flow downstream.** Each agent prompt includes the summary of every
 direct dependency's latest report and the path to the full file, framed as

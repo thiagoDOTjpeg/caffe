@@ -14,10 +14,11 @@ running `git status` and `git diff` to see what is already there. Keep what is
 correct, fix or discard what is not. Do not start over blindly.
 {{end}}
 {{- if .Findings}}
-## Review findings to address
+## Findings to address
 
-A reviewer rejected the current state of this worktree. Fix every finding
-below, or explain in `limitations` why one does not apply.
+A reviewer rejected the current state of this worktree, or the validation
+commands failed on it. Fix every finding below, or explain in `limitations`
+why one does not apply.
 {{range .Findings}}
 - [{{.Severity}}] {{if .File}}`{{.File}}{{if .Line}}:{{.Line}}{{end}}` — {{end}}{{.Description}}{{end}}
 {{end}}
@@ -27,6 +28,11 @@ below, or explain in `limitations` why one does not apply.
   the branch `{{.Branch}}`, created for you. Never touch the project root or
   any other worktree.
 - Do not modify files unrelated to the task.
+{{- if .Protected}}
+- Never modify these protected paths, not even to make a check pass. A change
+  that touches them is rejected:
+{{- range .Protected}} `{{.}}`{{end}}
+{{- end}}
 - Do not merge, rebase onto, push to or check out any other branch.
 - Follow the conventions already used in this codebase.
 - Write or update tests for the behaviour you change, and run them.

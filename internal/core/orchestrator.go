@@ -55,6 +55,10 @@ type session struct {
 	mu        sync.Mutex
 	resumable map[string]*c.Execution
 	conflicts map[string]bool
+	diffs     map[string]map[[32]byte]bool
+
+	conflictMu sync.Mutex
+	collected  map[string]bool
 }
 
 func (o *Orchestrator) say(format string, a ...any) {

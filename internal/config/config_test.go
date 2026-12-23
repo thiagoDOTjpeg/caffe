@@ -100,6 +100,9 @@ func TestInvalidSettingsAreNeverIgnored(t *testing.T) {
 		"studio unknown key":  {"studio:\n  colour: red\n", "colour"},
 		"studio blank editor": {"studio:\n  editor: \"   \"\n", "studio.editor"},
 		"studio wrong type":   {"studio:\n  mouse: maybe\n", "bool"},
+		"validation rounds":   {"orchestration:\n  max_validation_rounds: 11\n", "max_validation_rounds"},
+		"bad protected glob":  {"validation:\n  protected_paths: [\"[\"]\n", "protected_paths[0]"},
+		"absolute protected":  {"validation:\n  protected_paths: [\"/etc\"]\n", "protected_paths[0]"},
 	}
 	for name, tc := range cases {
 		_, err := Load(write(t, tc.yaml))
@@ -140,6 +143,19 @@ func TestStudioSection(t *testing.T) {
 	for _, theme := range StudioThemes {
 		if _, err := Load(write(t, "studio:\n  theme: "+theme+"\n")); err != nil {
 			t.Errorf("theme %s rejected: %v", theme, err)
+		}
+	}
+}
+
+func TestProtectedPaths(t *testing.T) {
+	cfg := Default("x")
+	cfg.Validation.ProtectedPaths = []string{"tests/", "*.lock", "internal/*_test.go"}
+	for file, want := range map[string]bool{
+		"tests/a/b.go": true, "go.lock": true, "internal/x_test.go": true,
+		"testsx/a.go": false, "a/go.lock": false, "internal/sub/x_test.go": false, "main.go": false,
+	} {
+		if got := cfg.Protected(file); got != want {
+			t.Errorf("Protected(%q) = %v, want %v", file, got, want)
 		}
 	}
 }

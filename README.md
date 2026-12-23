@@ -37,8 +37,18 @@ you: nothing is merged unless you approve the branch and confirm the merge.
   depends on.
 - **Review loop.** A rejected review sends the findings back to a developer in
   the same worktree, then reviews again.
+- **Criteria judged by rule.** The reviewer gives a verdict with evidence on
+  each acceptance criterion of the reviewed work; one unmet criterion rejects
+  the change even if the reviewer recommended approval.
+- **No progress, no more rounds.** A correction that leaves the change exactly
+  as it was in an earlier round stops the loop at once instead of spending the
+  remaining rounds.
 - **Validation with real exit codes.** Caffè runs your validation commands
-  itself and records what they returned.
+  itself and records what they returned. A failing command sends its exit code
+  and output back to the developer in the same worktree, then validates again.
+- **Protected paths.** A change that touches `validation.protected_paths`
+  (your tests, fixtures, lint config) is rejected, so an agent cannot pass a
+  check by weakening it.
 - **Verified, not believed.** Completion is a report file, a developer needs a
   real diff, and self-reported test results are labelled as unverified.
 - **Persistence and recovery.** Everything is in SQLite. If Caffè is killed,
@@ -103,8 +113,8 @@ runtime. Details: [docs/architecture.md](docs/architecture.md).
    |---|---|---|
    | researcher | project root, read-only | it reports |
    | developer | its own worktree and branch | it reports **and** the branch has a real diff |
-   | reviewer | the worktree under review, read-only | it explicitly approves; a rejection triggers a correction round |
-   | validator | the same worktree | every configured command exits 0 |
+   | reviewer | the worktree under review, read-only | it explicitly approves **and** every acceptance criterion has a "met" verdict with evidence; a rejection triggers a correction round |
+   | validator | the same worktree | every configured command exits 0; a failure triggers a correction round |
 
 5. **Handle failure.** Failed tasks are retried up to `max_task_retries`. When
    a task fails for good, its dependents are cancelled with the reason and
@@ -241,6 +251,7 @@ orchestration:
   max_concurrent_agents: 3
   max_task_retries: 2         # a task runs at most 3 times
   max_review_rounds: 2        # corrections after a rejected review
+  max_validation_rounds: 2    # corrections after failed validation commands
   default_timeout: 30m        # per task attempt
 agents:                       # role → agent kind, plus extra CLI args for that agent
   planner:    { kind: claude }
@@ -251,6 +262,7 @@ agents:                       # role → agent kind, plus extra CLI args for tha
 validation:
   commands: []                # e.g. ["go vet ./...", "go test ./..."]
   timeout: 15m                # per command
+  protected_paths: []         # e.g. ["tests/", "*_test.go"]; a change touching them is rejected
 git:
   worktree_directory: .caffe/worktrees
   branch_prefix: caffe        # branches are caffe/<run>/<task>
@@ -323,7 +335,10 @@ Nothing else is needed: no manual tags, no version file to edit.
   that depends on another starts from that task's branch; with several
   developer dependencies it starts from the nearest one only.
 - One runtime adapter (Herdr, through its CLI).
-- Only rejected reviews trigger corrections. A failed validation ends the run.
+- A correction made after failed validation is validated again but not
+  reviewed again.
+- Protected paths are checked on the committed diff, after the agent ran; they
+  are not a sandbox.
 - One orchestrator process per run. Several runs can coexist.
 - Read-only roles are a policy stated in the prompt and checked afterwards, not
   a sandbox. See [the trust model](docs/architecture.md#trust-model).
@@ -342,9 +357,8 @@ Not commitments; the order reflects what is known to be missing.
 1. Token accounting per execution, to see where a run spends.
 2. A project memory file injected into every prompt, and reuse of research
    from earlier runs when the code did not change.
-3. Corrections triggered by failed validation, not only by rejected reviews.
-4. A Herdr socket API adapter, replacing polling with status events.
-5. Validating the combination of parallel developer branches. Today a plan
+3. A Herdr socket API adapter, replacing polling with status events.
+4. Validating the combination of parallel developer branches. Today a plan
    cannot make one task build on two unrelated developer tasks, and parallel
    branches that conflict are reported as a warning as soon as the second one
    is delivered.

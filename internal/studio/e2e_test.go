@@ -99,7 +99,7 @@ func newE2E(t *testing.T) *e2eEnv {
 			os.WriteFile(filepath.Join(cwd, "feature.txt"), []byte("v1\n"), 0o644)
 			os.WriteFile(report, []byte(`{"status":"completed","summary":"created feature.txt","modified_files":["feature.txt"],"tests":[{"command":"go test ./...","exit_code":0}]}`), 0o644)
 		case strings.HasSuffix(agent, "-reviewer"):
-			os.WriteFile(report, []byte(`{"status":"completed","summary":"looks good","approved":true,"findings":[]}`), 0o644)
+			os.WriteFile(report, []byte(`{"status":"completed","summary":"looks good","approved":true,"findings":[],"criteria":[{"index":1,"met":true,"evidence":"feature.txt is there"}]}`), 0o644)
 		}
 	}
 	am := &agents.Manager{RT: rt, Poll: 5 * time.Millisecond, Log: zerolog.Nop(), IdleNudgeAfter: time.Minute, IdleGiveUpAfter: time.Minute}

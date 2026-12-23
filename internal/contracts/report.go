@@ -24,8 +24,45 @@ type Report struct {
 	Tests         []CommandRun `json:"tests,omitempty"`
 	Limitations   []string     `json:"limitations,omitempty"`
 
-	Approved *bool     `json:"approved,omitempty"`
-	Findings []Finding `json:"findings,omitempty"`
+	Approved *bool              `json:"approved,omitempty"`
+	Findings []Finding          `json:"findings,omitempty"`
+	Criteria []CriterionVerdict `json:"criteria,omitempty"`
+}
+
+type CriterionVerdict struct {
+	Index    int    `json:"index"`
+	Met      bool   `json:"met"`
+	Evidence string `json:"evidence"`
+}
+
+// JudgeCriteria applies the orchestrator's rule to a reviewer's verdicts on
+// the reviewed work's acceptance criteria (numbered from 1): every criterion
+// needs a verdict with evidence, and an unmet one rejects the change whatever
+// the reviewer recommended.
+func (r *Report) JudgeCriteria(criteria []string) error {
+	if r.Approved == nil {
+		return nil
+	}
+	got := map[int]CriterionVerdict{}
+	for _, v := range r.Criteria {
+		got[v.Index] = v
+	}
+	for i, text := range criteria {
+		v, ok := got[i+1]
+		if !ok {
+			return fmt.Errorf("invalid report: acceptance criterion %d (%q) has no verdict", i+1, text)
+		}
+		if strings.TrimSpace(v.Evidence) == "" {
+			return fmt.Errorf("invalid report: the verdict on acceptance criterion %d has no evidence", i+1)
+		}
+		if !v.Met {
+			rejected := false
+			r.Approved = &rejected
+			r.Findings = append(r.Findings, Finding{Severity: "high",
+				Description: fmt.Sprintf("acceptance criterion not met: %s (reviewer's evidence: %s)", text, v.Evidence)})
+		}
+	}
+	return nil
 }
 
 type CommandRun struct {

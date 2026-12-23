@@ -104,6 +104,10 @@ func TestCorrectionWaitsForAHumanLease(t *testing.T) {
 				return rejectReport
 			}
 		}
+		if role == c.RoleDeveloper && strings.Contains(prompt, "content-must-say-fixed") {
+			os.WriteFile(filepath.Join(cwd, "feature.txt"), []byte("fixed\n"), 0o644)
+			return okReport
+		}
 		return goodAgents(role, cwd, prompt)
 	}
 	var held <-chan struct{}

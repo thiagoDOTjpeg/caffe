@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,16 +139,40 @@ func (s *session) collectChanges(ctx context.Context, dev *c.Task, wt string) er
 		return err
 	}
 	s.event(c.Event{RunID: s.run.ID, TaskID: dev.ID, Type: c.EventDiffCollected, Payload: map[string]any{"path": path, "base": base, "files": files}})
-	s.warnConflicts(ctx, dev)
-	return s.Store.AddArtifact(ctx, &c.Artifact{RunID: s.run.ID, TaskID: dev.ID, Type: c.ArtifactDiff, Path: path,
-		Description: fmt.Sprintf("changes of task %s relative to %s (%d files)", dev.Key, base, len(files))})
+	var touched []string
+	for _, f := range files {
+		if s.Cfg.Protected(f) {
+			touched = append(touched, f)
+		}
+	}
+	if len(touched) == 0 {
+		s.warnConflicts(ctx, dev)
+	}
+	if err := s.Store.AddArtifact(ctx, &c.Artifact{RunID: s.run.ID, TaskID: dev.ID, Type: c.ArtifactDiff, Path: path,
+		Description: fmt.Sprintf("changes of task %s relative to %s (%d files)", dev.Key, base, len(files))}); err != nil {
+		return err
+	}
+	if len(touched) > 0 {
+		return fmt.Errorf("the change modifies protected files (validation.protected_paths): %s; restore them with `git checkout %s -- %s`",
+			strings.Join(touched, ", "), base, strings.Join(touched, " "))
+	}
+	return nil
 }
 
+// warnConflicts compares the change just collected with every other developer
+// change collected in this run. One lock covers marking and comparing, so of
+// two developers finishing together the second always sees the first.
 func (s *session) warnConflicts(ctx context.Context, dev *c.Task) {
+	s.conflictMu.Lock()
+	defer s.conflictMu.Unlock()
+	if s.collected == nil {
+		s.collected = map[string]bool{}
+	}
+	s.collected[dev.ID] = true
 	mine := s.sched.Snapshot(dev).BranchName
 	for _, other := range s.graph.Tasks() {
 		snap := s.sched.Snapshot(other)
-		if other == dev || other.Role != c.RoleDeveloper || snap.Status != c.TaskCompleted || snap.BranchName == "" {
+		if other == dev || other.Role != c.RoleDeveloper || snap.BranchName == "" || !(s.collected[other.ID] || snap.Status == c.TaskCompleted) {
 			continue
 		}
 		files, err := s.Git.MergeTree(ctx, snap.BranchName, mine)
@@ -155,10 +180,8 @@ func (s *session) warnConflicts(ctx context.Context, dev *c.Task) {
 			continue
 		}
 		key := min(dev.Key, other.Key) + "|" + max(dev.Key, other.Key) + "|" + strings.Join(files, ",")
-		s.mu.Lock()
 		seen := s.conflicts[key]
 		s.conflicts[key] = true
-		s.mu.Unlock()
 		if !seen {
 			s.warn(s.run.ID, dev.ID, fmt.Sprintf("the branches of %s and %s conflict on %s; only one of them can be merged as is",
 				other.Key, dev.Key, strings.Join(files, ", ")))
@@ -169,7 +192,9 @@ func (s *session) warnConflicts(ctx context.Context, dev *c.Task) {
 func (s *session) runReviewer(ctx context.Context, t *c.Task) error {
 	dev := s.graph.Nearest(t, c.RoleDeveloper)
 	if dev == nil {
-		rep, err := s.runAgent(ctx, &agentRun{owner: t, role: c.RoleReviewer, cwd: s.Cfg.Project.Path, tracked: true})
+		ar := &agentRun{owner: t, role: c.RoleReviewer, cwd: s.Cfg.Project.Path, tracked: true}
+		ar.data.ReviewedCriteria = t.AcceptanceCriteria
+		rep, err := s.runAgent(ctx, ar)
 		if err != nil {
 			return err
 		}
@@ -220,7 +245,7 @@ func (s *session) reviewOnce(ctx context.Context, t, dev *c.Task, wt string) (*c
 		return nil, err
 	}
 	ar := &agentRun{owner: t, role: c.RoleReviewer, cwd: wt, tracked: true}
-	ar.data.DiffPath, ar.data.BaseCommit = s.diffPath(dev), base
+	ar.data.DiffPath, ar.data.BaseCommit, ar.data.ReviewedCriteria = s.diffPath(dev), base, dev.AcceptanceCriteria
 	rep, err := s.runAgent(ctx, ar)
 
 	if dirty, derr := s.Git.IsDirty(context.WithoutCancel(ctx), wt); derr == nil && dirty {
@@ -238,11 +263,19 @@ func (s *session) correct(ctx context.Context, dev *c.Task, wt string, findings 
 		return err
 	}
 	lock()
+	if before, err := os.ReadFile(s.diffPath(dev)); err == nil {
+		s.seenDiff(dev, before)
+	}
 	ar := &agentRun{owner: dev, role: c.RoleDeveloper, cwd: wt}
 	ar.data.Branch, ar.data.Findings = s.sched.Snapshot(dev).BranchName, findings
 	_, err := s.runAgent(ctx, ar)
 	if err == nil {
 		err = s.collectChanges(ctx, dev, wt)
+	}
+	if err == nil {
+		if after, rerr := os.ReadFile(s.diffPath(dev)); rerr == nil && s.seenDiff(dev, after) {
+			err = errors.New("no progress: the correction left the change identical to an earlier round")
+		}
 	}
 	unlock()
 	switch {
@@ -255,41 +288,83 @@ func (s *session) correct(ctx context.Context, dev *c.Task, wt string, findings 
 	}
 }
 
+// seenDiff records a state of a developer task's change and reports whether
+// that exact state was already seen in this run.
+func (s *session) seenDiff(dev *c.Task, diff []byte) bool {
+	h := sha256.Sum256(diff)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.diffs == nil {
+		s.diffs = map[string]map[[32]byte]bool{}
+	}
+	if s.diffs[dev.ID] == nil {
+		s.diffs[dev.ID] = map[[32]byte]bool{}
+	}
+	seen := s.diffs[dev.ID][h]
+	s.diffs[dev.ID][h] = true
+	return seen
+}
+
 func (s *session) runValidator(ctx context.Context, t *c.Task) error {
 	cwd := s.Cfg.Project.Path
-	if dev := s.graph.Nearest(t, c.RoleDeveloper); dev != nil {
+	dev := s.graph.Nearest(t, c.RoleDeveloper)
+	if dev != nil {
 		if wt := s.sched.Snapshot(dev).WorktreePath; wt != "" {
 			cwd = wt
+		} else {
+			dev = nil
 		}
 	}
 	lock := s.wtLock(cwd)
-	lock.RLock()
-	defer lock.RUnlock()
-	if len(s.Cfg.Validation.Commands) > 0 {
-		return s.runCommands(ctx, t, cwd)
+	if len(s.Cfg.Validation.Commands) == 0 {
+		lock.RLock()
+		defer lock.RUnlock()
+		_, err := s.runAgent(ctx, &agentRun{owner: t, role: c.RoleValidator, cwd: cwd, tracked: true})
+		return err
 	}
-
-	_, err := s.runAgent(ctx, &agentRun{owner: t, role: c.RoleValidator, cwd: cwd, tracked: true})
-	return err
+	for round := 0; ; round++ {
+		lock.RLock()
+		failures, err := s.runCommands(ctx, t, cwd, round)
+		lock.RUnlock()
+		if err != nil || len(failures) == 0 {
+			return err
+		}
+		failed := fmt.Errorf("validation failed: %d of %d commands exited non-zero", len(failures), len(s.Cfg.Validation.Commands))
+		if dev == nil {
+			return Permanent(failed)
+		}
+		if round >= s.Cfg.Orchestration.MaxValidationRounds {
+			return Permanent(fmt.Errorf("%w after %d correction rounds of task %s", failed, round, dev.Key))
+		}
+		s.say("%-16s %v, correcting %s (round %d)", t.Key, failed, dev.Key, round+1)
+		err = s.withLease(ctx, t, dev, cwd, func() error { return s.correct(ctx, dev, cwd, failures, lock.Lock, lock.Unlock) })
+		if err != nil {
+			return Permanent(fmt.Errorf("correction of task %s failed: %w", dev.Key, err))
+		}
+	}
 }
 
-func (s *session) runCommands(ctx context.Context, t *c.Task, cwd string) error {
+func (s *session) runCommands(ctx context.Context, t *c.Task, cwd string, round int) ([]c.Finding, error) {
 	db := context.WithoutCancel(ctx)
 	if err := s.sched.Transition(ctx, t, c.TaskRunning, "running validation commands", nil); err != nil {
-		return err
+		return nil, err
 	}
 	attempt := s.sched.Snapshot(t).Attempts
-	dir := filepath.Join(s.RunDir(s.run.ID), t.Key, fmt.Sprintf("attempt-%d", attempt))
+	name := fmt.Sprintf("attempt-%d", attempt)
+	if round > 0 {
+		name += fmt.Sprintf("-round-%d", round+1)
+	}
+	dir := filepath.Join(s.RunDir(s.run.ID), t.Key, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	rep := c.Report{Status: "completed"}
-	failed := 0
+	var failures []c.Finding
 	for i, line := range s.Cfg.Validation.Commands {
 		argv := strings.Fields(line)
 		ex := &c.Execution{ID: uuid.NewString(), TaskID: t.ID, Attempt: attempt, Status: c.ExecRunning, Prompt: line, StartedAt: persistence.Now()}
 		if err := s.Store.SaveExecution(ctx, ex); err != nil {
-			return err
+			return nil, err
 		}
 		logPath := filepath.Join(dir, fmt.Sprintf("command-%d.log", i+1))
 		code, runErr := runCommand(ctx, s.Cfg.Validation.Timeout, cwd, argv, logPath)
@@ -298,48 +373,47 @@ func (s *session) runCommands(ctx context.Context, t *c.Task, cwd string) error 
 		ex.Output = runtime.Redact(fileTail(logPath, 2000))
 		if runErr != nil || code != 0 {
 			ex.Status = c.ExecFailed
-			failed++
 			if runErr != nil {
 				ex.Error = runErr.Error()
 			}
+			failures = append(failures, c.Finding{Severity: "high", Description: fmt.Sprintf(
+				"validation command `%s` exited %d (run by the orchestrator, not a claim). Last output:\n\n```\n%s\n```",
+				line, code, strings.TrimSpace(ex.Output))})
 		}
 		if ctx.Err() != nil {
 			ex.Status = c.ExecCancelled
 		}
 		if err := s.Store.SaveExecution(db, ex); err != nil {
-			return err
+			return nil, err
 		}
 		if err := s.Store.AddArtifact(db, &c.Artifact{RunID: s.run.ID, TaskID: t.ID, Type: c.ArtifactTestResult, Path: logPath,
 			Description: fmt.Sprintf("`%s` exit code %d", line, code)}); err != nil {
-			return err
+			return nil, err
 		}
 		s.event(c.Event{RunID: s.run.ID, TaskID: t.ID, Type: c.EventValidationCommand, Payload: map[string]any{
 			"execution_id": ex.ID, "command": line, "exit_code": code, "duration_ms": now.Sub(ex.StartedAt).Milliseconds()}})
 		s.say("%-16s `%s` → exit %d", t.Key, line, code)
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		rep.Tests = append(rep.Tests, c.CommandRun{Command: line, ExitCode: code, Summary: ex.Error})
 	}
-	rep.Summary = fmt.Sprintf("%d of %d validation commands passed (executed by the orchestrator in %s)", len(rep.Tests)-failed, len(rep.Tests), cwd)
-	if failed > 0 {
+	rep.Summary = fmt.Sprintf("%d of %d validation commands passed (executed by the orchestrator in %s)", len(rep.Tests)-len(failures), len(rep.Tests), cwd)
+	if len(failures) > 0 {
 		rep.Status = "failed"
 	}
 	data, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	reportPath := filepath.Join(dir, "report.json")
 	if err := os.WriteFile(reportPath, data, 0o644); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.Store.AddArtifact(db, &c.Artifact{RunID: s.run.ID, TaskID: t.ID, Type: c.ArtifactReport, Path: reportPath, Description: "validation result"}); err != nil {
-		return err
+		return nil, err
 	}
-	if failed > 0 {
-		return Permanent(fmt.Errorf("validation failed: %d of %d commands exited non-zero", failed, len(rep.Tests)))
-	}
-	return nil
+	return failures, nil
 }
 
 func runCommand(ctx context.Context, timeout time.Duration, dir string, argv []string, logPath string) (int, error) {
@@ -424,6 +498,7 @@ func (s *session) runAgent(ctx context.Context, ar *agentRun) (*c.Report, error)
 		d.ReportPath = agents.ReportPath(ar.cwd, ex.ID)
 		d.TaskKey, d.Title, d.Description, d.Criteria = owner.Key, owner.Title, owner.Description, owner.AcceptanceCriteria
 		d.Upstream = s.upstream(ctx, ar.owner)
+		d.Protected = s.Cfg.Validation.ProtectedPaths
 		prompt, err := agents.Render(ar.role, d)
 		if err != nil {
 			return nil, Permanent(err)
@@ -508,6 +583,9 @@ func (s *session) runAgent(ctx context.Context, ar *agentRun) (*c.Report, error)
 	if err == nil {
 		if report, err = c.ParseReport(ar.role, res.Report); err == nil && report.Status == "failed" {
 			err = fmt.Errorf("agent reported failure: %s", report.Summary)
+		}
+		if err == nil && ar.role == c.RoleReviewer {
+			err = report.JudgeCriteria(ar.data.ReviewedCriteria)
 		}
 	}
 	switch {

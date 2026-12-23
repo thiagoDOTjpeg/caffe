@@ -26,9 +26,11 @@ type PromptData struct {
 	Interrupted bool
 	PriorError  string
 	Findings    []contracts.Finding
+	Protected   []string
 
-	DiffPath   string
-	BaseCommit string
+	DiffPath         string
+	BaseCommit       string
+	ReviewedCriteria []string
 
 	Context  string
 	MaxTasks int
@@ -42,7 +44,7 @@ type Upstream struct {
 }
 
 var parseTemplates = sync.OnceValues(func() (*template.Template, error) {
-	return template.New("prompts").Option("missingkey=error").ParseFS(prompts.FS, "*.md")
+	return template.New("prompts").Funcs(template.FuncMap{"inc": func(i int) int { return i + 1 }}).Option("missingkey=error").ParseFS(prompts.FS, "*.md")
 })
 
 func Render(role contracts.Role, data PromptData) (string, error) {

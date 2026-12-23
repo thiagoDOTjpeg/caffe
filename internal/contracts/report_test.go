@@ -56,3 +56,31 @@ func TestReportCannotCarryCommands(t *testing.T) {
 		t.Fatalf("report = %+v", r)
 	}
 }
+
+func TestJudgeCriteria(t *testing.T) {
+	yes := true
+	criteria := []string{"a works", "b works"}
+	parse := func(js string) *Report {
+		r, err := ParseReport(RoleReviewer, []byte(js))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r := parse(`{"status":"completed","summary":"s","approved":true,"criteria":[{"index":1,"met":true,"evidence":"e"},{"index":2,"met":false,"evidence":"b-fails"}]}`)
+	if err := r.JudgeCriteria(criteria); err != nil || *r.Approved || len(r.Findings) != 1 || !strings.Contains(r.Findings[0].Description, "b-fails") {
+		t.Fatalf("unmet criterion did not reject: err=%v approved=%v findings=%v", err, *r.Approved, r.Findings)
+	}
+	r = parse(`{"status":"completed","summary":"s","approved":true,"criteria":[{"index":1,"met":true,"evidence":"e"}]}`)
+	if err := r.JudgeCriteria(criteria); err == nil || !strings.Contains(err.Error(), "criterion 2") {
+		t.Fatalf("missing verdict accepted: %v", err)
+	}
+	r = parse(`{"status":"completed","summary":"s","approved":true,"criteria":[{"index":1,"met":true,"evidence":" "},{"index":2,"met":true,"evidence":"e"}]}`)
+	if err := r.JudgeCriteria(criteria); err == nil || !strings.Contains(err.Error(), "no evidence") {
+		t.Fatalf("verdict without evidence accepted: %v", err)
+	}
+	r = &Report{Status: "completed", Summary: "s", Approved: &yes, Criteria: []CriterionVerdict{{1, true, "e"}, {2, true, "e"}}}
+	if err := r.JudgeCriteria(criteria); err != nil || !*r.Approved {
+		t.Fatalf("all met must stay approved: %v", err)
+	}
+}
